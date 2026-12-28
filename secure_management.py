@@ -275,8 +275,22 @@ def nearby_hospitals(lat, lng, may_fetch):
     return old or {"source": "Unavailable", "items": []}
 
 
+def rain_percent(mm):
+    """Our own 0-100 index from the highest daily rain forecast. Not a probability.
+    40 = heavy (64.5 mm), 60 = very heavy (115.6 mm), 80 = extremely heavy (204.5 mm)."""
+    steps = [(0, 0), (64.5, 40), (115.6, 60), (204.5, 80), (300, 100)]
+    for (a, x), (b, y) in zip(steps, steps[1:]):
+        if mm < b:
+            return int(x + (y - x) * (mm - a) / (b - a))
+    return 100
+
+
+rain_map_failed_at = 0
+
+
 def rain_map(may_fetch):
-    """Districts whose 3-day forecast has heavy rain (64.5 mm or more in a day)."""
+    """Districts whose 3-day forecast gives a rain risk of 40% or more."""
+    global rain_map_failed_at
     groups = {}
     for state, district, _, _, lat, lng in PINS.values():
         if lat is not None and state != "Na":
@@ -285,33 +299,50 @@ def rain_map(may_fetch):
     for (state, district), coords in sorted(groups.items()):
         lats, lngs = sorted(c[0] for c in coords), sorted(c[1] for c in coords)
         points.append((state, district, lats[len(lats) // 2], lngs[len(lngs) // 2]))
-    saved = os.path.join(RAIN_DIR, "districts.json")
+    saved = os.path.join(RAIN_DIR, "risk_districts.json")
     data = None
     try:
         with open(saved) as f:
             data = json.load(f)
     except (OSError, ValueError):
         pass
-    if may_fetch and (data is None or time.time() - data["time"] > 3 * 3600):
+    stale = data is None or time.time() - data["time"] > 3 * 3600
+    if may_fetch and stale and time.time() - rain_map_failed_at > 600:
         try:
             areas = []
             for i in range(0, len(points), 100):
                 part = points[i:i + 100]
                 url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
                        "&daily=precipitation_sum&forecast_days=3&timezone=Asia%%2FKolkata"
+                       "&current=weather_code,temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m"
                        % (",".join(str(x[2]) for x in part), ",".join(str(x[3]) for x in part)))
                 with urllib.request.urlopen(url, timeout=15) as res:
                     answer = json.load(res)
                 for (state, district, lat, lng), d in zip(part, answer if isinstance(answer, list) else [answer]):
-                    risk = rain_risk({"dates": d["daily"]["time"], "rain_mm": d["daily"]["precipitation_sum"], "fetched_at": utc_now()})
-                    if risk and risk["level"] != "Low":
-                        areas.append({"name": district, "state": state, "coords": [lat, lng], "level": risk["level"], "reason": risk["reasons"][0]})
+                    today = datetime.datetime.now(IST).date().isoformat()
+                    days = [(mm, day) for day, mm in zip(d["daily"]["time"], d["daily"]["precipitation_sum"])
+                            if day >= today and mm is not None]
+                    if not days:
+                        continue
+                    mm, day = max(days)
+                    risk = rain_percent(mm)
+                    if risk < 40:
+                        continue
+                    info = rain_risk({"dates": [day], "rain_mm": [mm], "fetched_at": utc_now(),
+                                      "elevation_m": d.get("elevation")})
+                    now = d.get("current", {})
+                    areas.append({"name": district, "state": state, "coords": [lat, lng], "risk": risk,
+                                  "reasons": info["reasons"], "temp": now.get("temperature_2m"),
+                                  "humidity": now.get("relative_humidity_2m"), "rain": now.get("precipitation"),
+                                  "wind": now.get("wind_speed_10m"),
+                                  "code": now.get("weather_code")})
             data = {"time": time.time(), "areas": areas}
             os.makedirs(RAIN_DIR, exist_ok=True)
             with open(saved, "w") as f:
                 json.dump(data, f)
-        except (OSError, ValueError, KeyError):
-            pass
+        except (OSError, ValueError, KeyError) as error:
+            rain_map_failed_at = time.time()
+            print("  [!] District rain map not fetched:", error)
     return data or {"time": None, "areas": []}
 
 
@@ -1454,17 +1485,56 @@ ASSETS['js/app.js'] = r'''(() => {
       L.tileLayer(local ? '/tiles/{z}/{x}/{y}.png' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
         { attribution: '© OpenStreetMap contributors', maxZoom: 17 }).addTo(map);
       layer = L.layerGroup().addTo(map);
+      setInterval(loadRain, 10 * 60 * 1000);
     }
   }
 
+  const riskColor = (r) => (r >= 80 ? '#ef4444' : r >= 60 ? '#f97316' : '#facc15');
+  let openArea = null;
+
+  function sky(c) {
+    if (c == null) return 'no data';
+    if (c >= 95) return 'Thunderstorm';
+    if (c >= 80) return c >= 85 && c <= 86 ? 'Snow showers' : 'Rain showers';
+    if (c >= 71) return 'Snow';
+    if (c >= 61) return 'Rain';
+    if (c >= 51) return 'Drizzle';
+    if (c >= 45) return 'Fog';
+    return c === 0 ? 'Clear' : 'Cloudy';
+  }
+
+  function areaDetails(a, time) {
+    const v = (x, unit) => (x == null ? 'no data' : `${x}${unit}`);
+    return `<b>${esc(a.name)}, ${esc(a.state)}</b><br>
+      <b style="color:${riskColor(a.risk)}">Rain risk: ${a.risk}%</b>
+      <div>Why:</div><ul class="list-disc pl-4">${a.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+      Weather: ${sky(a.code)}<br>
+      Temperature: ${v(a.temp, ' °C')}<br>Humidity: ${v(a.humidity, '%')}<br>
+      Rain now: ${v(a.rain, ' mm')}<br>Wind: ${v(a.wind, ' km/h')}<br>
+      <span class="text-slate-400">Checked ${esc(when(time))}. Our own index, not an official warning.</span>`;
+  }
+
   async function loadRain() {
-    text('rain-note', 'Checking the district rain forecast…');
-    const d = await api('/api/rainmap');
+    let d;
+    try {
+      d = await api('/api/rainmap');
+    } catch (error) {
+      text('rain-note', 'Could not update the rain risk. Any circles shown are old. This does not mean there is no risk.');
+      return;
+    }
+    const reopen = openArea;
     layer.clearLayers();
-    d.areas.forEach((a) => L.circleMarker(a.coords, { radius: 7, color: COLOR[a.level], fillOpacity: 0.5 })
-      .bindTooltip(`${esc(a.name)}, ${esc(a.state)}: ${esc(a.level)} rain risk<br>${esc(a.reason)}`).addTo(layer));
+    d.areas.forEach((a) => {
+      const key = `${a.state}|${a.name}`;
+      const m = L.circleMarker(a.coords, { radius: 9, color: riskColor(a.risk), fillOpacity: 0.7 })
+        .bindPopup(areaDetails(a, d.time)).addTo(layer);
+      m.on('click', () => map.flyTo(a.coords, Math.max(map.getZoom(), 10)));
+      m.on('popupopen', () => { openArea = key; });
+      m.on('popupclose', () => { openArea = null; });
+      if (key === reopen) m.openPopup();
+    });
     text('rain-note', d.time
-      ? `Circles: ${d.areas.length} districts with heavy rain forecast. Checked ${new Date(d.time * 1000).toLocaleString()} (Open-Meteo).`
+      ? `${d.areas.length} districts at 40% or more (yellow 40-59, orange 60-79, red 80-100). Checked ${when(d.time)} (Open-Meteo). No circle does not mean safe.`
       : 'District rain forecast is unavailable right now. This does not mean there is no risk.');
   }
 
