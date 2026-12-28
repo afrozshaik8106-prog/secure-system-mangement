@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Secure Management Portal</title>
+<link rel="stylesheet" href="/css/vendor.css">
+<script src="/js/vendor.js"></script>
+<style>
+  body{margin:0;background:#060b18;color:#e2e8f0;font:14px/1.5 system-ui,sans-serif}
+  header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:10px 16px;background:#0b1329;border-bottom:1px solid #1e293b}
+  main{max-width:1100px;margin:auto;padding:14px}
+  h2{font-size:16px;font-weight:800;color:#67e8f9;margin:0 0 8px}
+  section{background:#0d1530;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-bottom:14px}
+  .card{background:#0a1022;border:1px solid #1e293b;border-radius:8px;padding:10px;margin:8px 0;overflow-wrap:anywhere}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
+  input,select,textarea{width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px;color:#fff}
+  label{font-size:12px;color:#94a3b8;display:block}
+  button,.btn{display:inline-block;background:#0891b2;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:700;cursor:pointer;margin:4px 4px 0 0;text-decoration:none}
+  button.alt,.btn.alt{background:#1e293b;color:#67e8f9}
+  button.sos{background:#dc2626;font-size:20px;width:100%;padding:16px}
+  .tag{display:inline-block;border:1px solid #0e7490;border-radius:99px;padding:0 8px;font-size:12px;color:#67e8f9}
+  .warn{color:#fbbf24;font-size:12px}.muted{color:#94a3b8;font-size:12px}
+  #map{height:380px;border-radius:8px}
+  #msg{position:fixed;bottom:12px;left:12px;right:12px;max-width:600px;margin:auto;background:#1e293b;border:1px solid #67e8f9;border-radius:8px;padding:10px;z-index:2000}
+  img.photo{max-width:100%;max-height:320px;border-radius:8px;display:block;margin-top:6px}
+</style>
+</head>
+<body>
+<header>
+  <div><b>🛡️ SECURE MANAGEMENT</b> <span class="muted">Portal</span></div>
+  <div id="who"></div>
+</header>
+<main>
+  <p class="warn">Independent project, not an official warning or rescue service. In danger call <a href="tel:112">112</a>.</p>
+  <div id="auth"></div>
+  <div id="dash"></div>
+</main>
+<div id="msg" hidden></div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const when = (t) => t ? new Date(t).toLocaleString('en-IN') : '';
+const ROLE = {citizen:'Citizen', rescue:'Rescue Team', field:'Field Officer', admin:'Administrator'};
+let me = null, data = null, meta = null, pins = null, timer = null, watch = null, watchSos = null, lastSent = 0, lastHtml = {}, map = null, layer = null, fitted = false;
+
+function say(text) { const m = $('msg'); m.textContent = text; m.hidden = false; clearTimeout(say.t); say.t = setTimeout(() => m.hidden = true, 6000); }
+
+async function api(path, body) {
+  const res = await fetch('/api/p/' + path, body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && me) { me = null; boot(); }
+    throw new Error(out.error || 'Request failed');
+  }
+  return out;
+}
+const act = async (path, body, done) => { try { await api(path, body || {}); if (done) say(done); await refresh(); return true; } catch (e) { say(e.message); return false; } };
+
+const gps = () => new Promise((ok, no) => {
+  if (!navigator.geolocation) return no(new Error('This browser has no GPS support'));
+  navigator.geolocation.getCurrentPosition((p) => ok({lat:p.coords.latitude, lng:p.coords.longitude, accuracy:p.coords.accuracy}),
+    () => no(new Error('Location permission is needed. Allow it, or call 112.')), {enableHighAccuracy:true, timeout:15000, maximumAge:10000});
+});
+
+// Shrinks a photo in the browser before upload.
+async function shrink(input) {
+  const file = input && input.files[0];
+  if (!file) return null;
+  const img = await createImageBitmap(file);
+  for (const [side, q] of [[1280,.75],[1024,.65],[800,.55],[640,.45]]) {
+    const k = Math.min(1, side / Math.max(img.width, img.height)), c = document.createElement('canvas');
+    c.width = img.width * k; c.height = img.height * k; c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const url = c.toDataURL('image/jpeg', q);
+    if (url.length < 600000) return url;
+  }
+  throw new Error('Photo is too large');
+}
+
+const form = (f) => Object.fromEntries([...new FormData(f)].filter(([, v]) => typeof v === 'string'));
+const field = (name, label, type = 'text', extra = '') => `<label>${label}<input name="${name}" type="${type}" ${extra}></label>`;
+const select = (name, label, options) => `<label>${label}<select name="${name}">${options.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('')}</select></label>`;
+
+// ---------- location picker (State > District > Mandal > Area/PIN), built-in PIN data ----------
+const locationFields = () => `${select('state','State',[['','Select…']])}${select('district','District',[['','Select…']])}${select('mandal','Mandal / Taluk',[['','Select…']])}${select('pincode','Area / PIN code',[['','Select…']])}<input type="hidden" name="village">`;
+async function wireLocation(f, value = {}) {
+  if (!pins) pins = await (await fetch('/api/pins')).json();
+  const E = f.elements, rows = Object.entries(pins);
+  const fill = (el, list, chosen) => { el.innerHTML = '<option value="">Select…</option>' + list.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join(''); el.value = chosen || ''; };
+  const names = (col, ok) => [...new Set(rows.filter(([, r]) => ok(r)).map(([, r]) => r[col]))].filter((x) => x && x !== 'Na').sort().map((x) => [x, x]);
+  const districts = (c) => fill(E.district, names(1, (r) => r[0] === E.state.value), c);
+  const mandals = (c) => fill(E.mandal, names(2, (r) => r[0] === E.state.value && r[1] === E.district.value), c);
+  const areas = (c) => fill(E.pincode, rows.filter(([, r]) => r[0] === E.state.value && r[1] === E.district.value && r[2] === E.mandal.value).map(([k, r]) => [k, `${r[3]} - ${k}`]), c);
+  fill(E.state, names(0, () => true), value.state); districts(value.district); mandals(value.mandal); areas(value.pincode);
+  E.village.value = value.village || '';
+  E.state.onchange = () => { districts(); mandals(); areas(); };
+  E.district.onchange = () => { mandals(); areas(); };
+  E.mandal.onchange = () => areas();
+  E.pincode.onchange = () => { E.village.value = pins[E.pincode.value]?.[3] || ''; };
+}
+
+// ---------- login / registration ----------
+function authScreen(role = 'citizen', registering = false) {
+  $('dash').innerHTML = ''; $('who').innerHTML = '<a class="btn alt" href="/">Home</a>';
+  $('auth').innerHTML = `<section><h2>Login as</h2>${Object.entries(ROLE).map(([k, v]) => `<button type="button" class="${k === role ? '' : 'alt'}" data-role="${k}">${v}</button>`).join('')}
+    ${registering ? `<form id="reg" class="grid" style="margin-top:12px">${field('name','Full name','text','required maxlength="60"')}${field('mobile','Mobile number','tel','required pattern="[6-9][0-9]{9}"')}${field('email','Email (optional)','email')}
+      ${field('password','Password (8+ characters)','password','required minlength="8"')}${field('confirm','Confirm password','password','required')}${locationFields()}<div><button>Create account</button> <button type="button" class="alt" id="back">Back to login</button></div></form>
+      <p class="warn">Mobile OTP is not set up yet, so numbers are not verified.</p>`
+    : `<form id="login" class="grid" style="margin-top:12px">${field('mobile', role === 'admin' ? 'Mobile number or "admin"' : 'Mobile number','text','required maxlength="10" autocomplete="username"')}${field('password','Password','password','required autocomplete="current-password"')}<div><button>Login</button>${role === 'citizen' ? ' <button type="button" class="alt" id="new">New citizen? Register</button>' : ''}</div></form>
+      <p class="muted">${role === 'citizen' ? 'Forgot password? Ask an Administrator to reset it.' : 'This account is created by an Administrator. Forgot password? Ask them to reset it.'}</p>`}</section>`;
+  $('auth').querySelectorAll('[data-role]').forEach((b) => b.onclick = () => authScreen(b.dataset.role));
+  if ($('new')) $('new').onclick = () => authScreen('citizen', true);
+  if ($('back')) $('back').onclick = () => authScreen('citizen');
+  const f = $('reg') || $('login');
+  if (registering) wireLocation(f);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    try { me = (await api(registering ? 'register' : 'login', {...form(f), role})).user; boot(); } catch (err) { say(err.message); }
+  };
+}
+
+// ---------- dashboards ----------
+function box(id, title, html = '') { return `<section><h2>${title}</h2><div id="${id}">${html}</div></section>`; }
+
+function layout() {
+  const account = `<section><details><summary><b>Profile and password</b></summary>
+    <form id="profile" class="grid">${field('name','Full name','text','required')}${field('email','Email','email')}${locationFields()}<div><button>Save profile</button></div></form>
+    <form id="pass" class="grid">${field('old','Current password','password','required')}${field('password','New password','password','required minlength="8"')}<div><button>Change password</button></div></form></details></section>`;
+  const reportForm = (title) => `<section><h2>${title}</h2><form id="report" class="grid">${select('category','Category',meta.categories.map((c) => [c, c]))}${field('title','Title','text','required maxlength="120"')}
+    <label>Description<textarea name="description" maxlength="1000"></textarea></label>${locationFields()}<label>Photo (optional)<input type="file" accept="image/*" id="report-photo"></label>
+    <label><input type="checkbox" id="report-gps" checked style="width:auto"> Attach my current GPS location</label><div><button>Submit report</button></div></form></section>`;
+  const mapBox = `<section><h2>Map</h2><div id="map"></div><p class="muted">Red: SOS • Yellow: incident • Green: you</p></section>`;
+  let html = '';
+  if (me.role === 'citizen') {
+    html = `<section><h2>Emergency SOS</h2><form id="sos" class="grid">${select('kind','Emergency type',meta.sosTypes.map((c) => [c, c]))}<label>Description<textarea name="description" maxlength="500"></textarea></label><label>Photo (optional)<input type="file" accept="image/*" id="sos-photo"></label></form>
+      <button class="sos" id="sos-btn">🆘 SEND SOS</button><p class="warn">SOS reaches this site's Administrator only. It does not call police, ambulance or 112.</p></section>`
+      + box('my-sos','My SOS requests') + box('near','Weather and nearby hospitals','<button class="alt" id="near-btn">Show for my location</button>') + mapBox + reportForm('Report an incident') + box('incidents','Verified and my reports') + account;
+  } else if (me.role === 'rescue') {
+    html = box('my-sos','Assigned emergency requests') + box('route','Route','<p class="muted">Choose "Show route" on a request.</p>') + mapBox + box('near','Nearby hospitals','<button class="alt" id="near-btn">Show for my location</button>') + box('incidents','Verified flood and road warnings') + account;
+  } else if (me.role === 'field') {
+    html = box('incidents','Assigned inspections and my reports') + mapBox + reportForm('New ground report') + account;
+  } else {
+    html = box('stats','Overview') + box('my-sos','SOS requests') + box('incidents','Incident reports') + mapBox
+      + `<section><h2>Create staff account</h2><form id="staff" class="grid">${select('role','Role',[['rescue','Rescue Team'],['field','Field Officer'],['admin','Administrator']])}${field('name','Name','text','required')}${field('mobile','Mobile number','tel','required pattern="[6-9][0-9]{9}"')}${field('password','Temporary password','password','required minlength="8" autocomplete="new-password"')}<div><button>Create</button></div></form></section>`
+      + box('users','Users') + box('audit','Audit log') + account;
+  }
+  $('dash').innerHTML = html; lastHtml = {}; map = null; fitted = false;
+
+  const profile = $('profile');
+  profile.elements.namedItem('name').value = me.name; profile.elements.email.value = me.email;
+  wireLocation(profile, me);
+  profile.onsubmit = async (e) => { e.preventDefault(); if (await act('profile', form(profile), 'Profile saved')) me = data.me; };
+  $('pass').onsubmit = async (e) => { e.preventDefault(); if (await act('password', form($('pass')), 'Password changed')) $('pass').reset(); };
+  const report = $('report');
+  if (report) {
+    wireLocation(report, me.role === 'citizen' ? me : {});
+    report.onsubmit = async (e) => {
+      e.preventDefault();
+      const b = report.querySelector('button'); b.disabled = true;
+      try {
+        const body = {...form(report), photo: await shrink($('report-photo'))};
+        if ($('report-gps').checked) Object.assign(body, await gps());
+        if (await act('incidents', body, 'Report submitted. It is unverified until checked.')) { report.reset(); wireLocation(report, me.role === 'citizen' ? me : {}); }
+      } catch (err) { say(err.message); }
+      b.disabled = false;
+    };
+  }
+  if ($('sos-btn')) $('sos-btn').onclick = async () => {
+    const b = $('sos-btn'); b.disabled = true;
+    try {
+      say('Getting your location…');
+      const body = {...form($('sos')), ...await gps(), photo: await shrink($('sos-photo'))};
+      if (await act('sos', body, 'SOS sent. Also call 112 if you are in danger.')) $('sos').reset();
+    } catch (err) { say(err.message); }
+    b.disabled = false;
+  };
+  if ($('near-btn')) $('near-btn').onclick = async () => {
+    try {
+      const p = await gps(); $('near').textContent = 'Loading…';
+      const get = async (u) => (await fetch(u)).json();
+      const [h, w] = await Promise.all([get(`/api/nearby-hospitals?lat=${p.lat}&lng=${p.lng}`), me.role === 'citizen' ? get(`/api/live?lat=${p.lat}&lng=${p.lng}`) : null]);
+      $('near').innerHTML = (w ? `<div class="card">${w.temp === undefined ? 'Weather unavailable' : `${esc(w.mode === 'live' ? 'LIVE' : 'Saved forecast')} • ${esc(w.temp)} °C • rain ${esc(w.rain)} mm • humidity ${esc(w.humidity)}% • wind ${esc(w.wind)} km/h<div class="muted">Open-Meteo.com, as of ${esc(w.time)} IST</div>`}</div>` : '')
+        + ((h.items || []).slice(0, 6).map((x) => `<div class="card"><b>${esc(x.name)}</b> • ${esc(x.km)} km ${x.phone ? '• ' + esc(x.phone) : ''}</div>`).join('') || '<div class="card">Data unavailable</div>')
+        + '<p class="muted">Hospitals: © OpenStreetMap contributors. Straight-line distance.</p>';
+    } catch (err) { say(err.message); }
+  };
+  const staff = $('staff');
+  if (staff) staff.onsubmit = async (e) => { e.preventDefault(); if (await act('users', form(staff), 'Account created')) staff.reset(); };
+}
+
+// Redraw only when content changed, so typing and choices are not lost.
+function paint(id, html) {
+  const el = $(id);
+  if (!el || lastHtml[id] === html || el.contains(document.activeElement) && /SELECT|INPUT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  lastHtml[id] = html; el.innerHTML = html;
+}
+
+const mapsLink = (a, b) => `<a class="btn alt" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1${a ? `&origin=${a.lat},${a.lng}` : ''}&destination=${b.lat},${b.lng}&travelmode=driving">Open in Google Maps</a>`;
+const staffList = (role) => data.users.filter((u) => u.role === role && u.active);
+
+function sosCard(s) {
+  let buttons = '';
+  if (s.lat != null && me.role !== 'citizen') buttons += `<button class="alt" data-do="route" data-id="${s.id}">Show route</button>` + mapsLink(null, s);
+  if (me.role === 'rescue') buttons += (s.next || []).map((n) => `<button data-do="status" data-id="${s.id}" data-v="${n}">${{Accepted:'Accept request', Started:'Start rescue', 'On The Way':'On the way', Reached:'Reached location', Rescued:'Rescue completed', Escalated:'Unable to reach / escalate'}[n]}</button>`).join('');
+  if (me.role === 'citizen' && s.sharing) buttons += `<button class="alt" data-do="stop" data-id="${s.id}">Stop location sharing</button>`;
+  if (me.role === 'admin') {
+    if (['Pending','Assigned','Escalated'].includes(s.status)) buttons += `<select id="team-${s.id}" style="width:auto"><option value="">Choose rescue team</option>${staffList('rescue').map((u) => {
+      const busy = data.sos.filter((x) => x.rescue?.id === u.id && !['Rescued','Closed','Escalated'].includes(x.status)).length;
+      return `<option value="${u.id}">${esc(u.name)} (${busy ? busy + ' active' : 'free'})</option>`; }).join('')}</select><button data-do="assign" data-id="${s.id}">Assign</button>`;
+    if (['Rescued','Pending','Escalated'].includes(s.status)) buttons += `<button class="alt" data-do="close" data-id="${s.id}" data-v="${s.status}">Close</button>`;
+    buttons += `<button class="alt" data-do="priority" data-id="${s.id}" data-v="${s.priority}">Change priority</button>`;
+  }
+  return `<div class="card"><b>SOS-${s.id} • ${esc(s.kind)}</b> <span class="tag">${esc(s.status)}</span> <span class="tag">${esc(s.priority)}</span>
+    <div>${esc(s.description)}</div>${s.citizen && me.role !== 'citizen' ? `<div>${esc(s.citizen.name)} • <a href="tel:${esc(s.citizen.mobile)}">${esc(s.citizen.mobile)}</a></div>` : ''}
+    ${s.rescue ? `<div>Rescue team: ${esc(s.rescue.name)} • <a href="tel:${esc(s.rescue.mobile)}">${esc(s.rescue.mobile)}</a></div>` : ''}
+    ${s.lat != null ? `<div class="muted">GPS ${s.lat.toFixed(5)}, ${s.lng.toFixed(5)} (±${Math.round(s.accuracy)} m) at ${when(s.located_at)} • ${s.sharing ? 'live sharing on' : 'last shared point'}</div>` : ''}
+    <div class="muted">${s.log.map((l) => `${when(l.at)} — ${esc(l.status)}${l.note ? ': ' + esc(l.note) : ''}`).join('<br>')}</div>
+    ${s.has_photo ? `<button class="alt" data-do="photo" data-v="sos/${s.id}">View photo</button>` : ''}${buttons}</div>`;
+}
+
+function incidentCard(i) {
+  let buttons = '';
+  if (i.has_photo) buttons += `<button class="alt" data-do="photo" data-v="incident/${i.id}">View photo</button>`;
+  if (i.has_evidence) buttons += `<button class="alt" data-do="photo" data-v="evidence/${i.id}">View officer evidence</button>`;
+  if (i.lat != null) buttons += mapsLink(null, i);
+  if (me.role === 'admin') buttons += `<select id="officer-${i.id}" style="width:auto"><option value="">Choose field officer</option>${staffList('field').map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}</select><button data-do="iassign" data-id="${i.id}">Assign</button>`;
+  if (me.role === 'admin' || me.role === 'field' && i.officer_id === me.id) buttons += `<div class="grid"><select id="d-${i.id}">${['Verified','Rejected','Duplicate','Resolved'].map((x) => `<option>${x}</option>`).join('')}</select><input id="n-${i.id}" placeholder="Ground conditions / reason (water level, roads…)" maxlength="1000">${me.role === 'field' ? `<input type="file" accept="image/*" id="p-${i.id}">` : ''}<button data-do="decide" data-id="${i.id}">Submit decision</button></div>`;
+  return `<div class="card"><b>INC-${i.id} • ${esc(i.title)}</b> <span class="tag">${esc(i.status)}</span>
+    <div>${esc(i.category)} • ${esc([i.village, i.mandal, i.district, i.state, i.pincode].filter(Boolean).join(', '))}</div><div>${esc(i.description)}</div>
+    <div class="muted">Source: ${esc(i.source)} • reported ${when(i.created_at)} • updated ${when(i.updated_at)}${i.lat != null ? ` • GPS ${i.lat.toFixed(5)}, ${i.lng.toFixed(5)}` : ''}</div>
+    ${i.officer ? `<div class="muted">Officer: ${esc(i.officer)}${i.officer_lat != null ? ` at GPS ${i.officer_lat.toFixed(5)}, ${i.officer_lng.toFixed(5)}` : ''}</div>` : ''}
+    ${i.reporter ? `<div class="muted">Reported by ${esc(i.reporter)}</div>` : ''}${i.officer_notes ? `<div>Notes: ${esc(i.officer_notes)}</div>` : ''}
+    ${i.duplicate_of && ['Pending','Under Verification'].includes(i.status) ? `<div class="warn">Possible duplicate of INC-${i.duplicate_of}</div>` : ''}${buttons}</div>`;
+}
+
+function drawMap() {
+  if (!$('map') || !window.L) return;
+  if (!map) {
+    map = L.map('map').setView([21, 79], 5);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap contributors'}).addTo(map);
+    layer = L.layerGroup().addTo(map); routeLayer = L.layerGroup().addTo(map);
+  }
+  layer.clearLayers();
+  const points = [];
+  const dot = (p, color, label) => { L.circleMarker([p.lat, p.lng], {radius:9, color, fillOpacity:.6}).bindPopup(esc(label)).addTo(layer); points.push([p.lat, p.lng]); };
+  data.sos.filter((s) => s.lat != null && !['Rescued','Closed'].includes(s.status)).forEach((s) => dot(s, '#ef4444', `SOS-${s.id} ${s.kind} (${s.status})`));
+  data.incidents.filter((i) => i.lat != null && !['Rejected','Duplicate','Resolved'].includes(i.status)).forEach((i) => dot(i, '#eab308', `INC-${i.id} ${i.title} (${i.status})`));
+  if (points.length && !fitted) { map.fitBounds(points, {maxZoom:15, padding:[30,30]}); fitted = true; }
+}
+
+let routeLayer = null;
+async function showRoute(sos) {
+  try {
+    const from = await gps(), box = $('route') || $('near');
+    routeLayer.clearLayers();
+    L.circleMarker([from.lat, from.lng], {radius:9, color:'#22c55e', fillOpacity:.8}).addTo(routeLayer);
+    let info = '';
+    try {
+      const r = await (await fetch(`https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${sos.lng},${sos.lat}?alternatives=true&overview=full&geometries=geojson`)).json();
+      r.routes.forEach((x, n) => L.geoJSON(x.geometry, {style:{color: n ? '#64748b' : '#22d3ee', weight: n ? 3 : 6}}).addTo(routeLayer));
+      info = r.routes.map((x, n) => `<div class="card">${n ? 'Alternative ' + n : 'Suggested route'}: ${(x.distance / 1000).toFixed(1)} km • about ${Math.round(x.duration / 60)} min</div>`).join('');
+    } catch (e) { info = '<div class="card">Route data unavailable. Use Google Maps.</div>'; }
+    map.fitBounds([[from.lat, from.lng], [sos.lat, sos.lng]], {padding:[40,40]});
+    if (box) box.innerHTML = info + mapsLink(from, sos) + '<p class="warn">Routes do not check floods or road closures. They are not verified as safe.</p>';
+    $('map').scrollIntoView({behavior:'smooth'});
+  } catch (err) { say(err.message); }
+}
+
+// Sends live location while the citizen has an open SOS with sharing on.
+function liveSharing() {
+  const open = me.role === 'citizen' && data.sos.find((s) => s.sharing && !['Rescued','Closed'].includes(s.status));
+  if (watch !== null && (!open || open.id !== watchSos)) { navigator.geolocation.clearWatch(watch); watch = null; }
+  if (open && watch === null && navigator.geolocation) {
+    watchSos = open.id;
+    watch = navigator.geolocation.watchPosition((p) => {
+      if (Date.now() - lastSent < 10000 || watch === null) return;
+      lastSent = Date.now();
+      api(`sos/${watchSos}/location`, {lat:p.coords.latitude, lng:p.coords.longitude, accuracy:p.coords.accuracy}).catch(() => {});
+    }, () => {}, {enableHighAccuracy:true});
+  }
+}
+
+function render() {
+  $('who').innerHTML = `<span><b>${esc(data.me.name)}</b> <span class="tag">${ROLE[me.role]}</span> <span class="muted">${navigator.onLine ? 'Online' : 'Offline'} • synced ${new Date(data.time).toLocaleTimeString('en-IN')}</span></span> <a class="btn alt" href="/">Home</a><button class="alt" id="out">Logout</button>`;
+  $('out').onclick = async () => { await api('logout', {}).catch(() => {}); me = null; boot(); };
+  const active = data.sos.filter((s) => !['Rescued','Closed'].includes(s.status)), done = data.sos.filter((s) => ['Rescued','Closed'].includes(s.status));
+  paint('my-sos', (active.map(sosCard).join('') || '<p class="muted">No active requests.</p>') + (done.length ? `<details><summary>Rescue history (${done.length})</summary>${done.map(sosCard).join('')}</details>` : ''));
+  paint('incidents', data.incidents.map(incidentCard).join('') || '<p class="muted">Nothing to show.</p>');
+  if (me.role === 'admin') {
+    const n = (f) => data.sos.filter(f).length;
+    paint('stats', `<div class="grid">${[['Waiting SOS', n((s) => ['Pending','Escalated'].includes(s.status))], ['Active rescues', n((s) => !['Pending','Escalated','Rescued','Closed'].includes(s.status))], ['Completed', done.length], ['Unverified reports', data.incidents.filter((i) => ['Pending','Under Verification'].includes(i.status)).length], ['Citizens', data.users.filter((u) => u.role === 'citizen').length]].map(([k, v]) => `<div class="card"><div class="muted">${k}</div><b style="font-size:22px">${v}</b></div>`).join('')}</div>`);
+    paint('users', data.users.map((u) => `<div class="card"><b>${esc(u.name)}</b> <span class="tag">${ROLE[u.role]}</span> ${esc(u.mobile)} ${u.active ? '' : '<span class="warn">Suspended</span>'}${u.id === me.id ? '' : `<div><button class="alt" data-do="active" data-id="${u.id}" data-v="${u.active ? '' : '1'}">${u.active ? 'Suspend' : 'Reactivate'}</button><button class="alt" data-do="reset" data-id="${u.id}">Reset password</button></div>`}</div>`).join(''));
+    paint('audit', `<div style="max-height:300px;overflow:auto">${data.audit.map((a) => `<div class="muted">${when(a.timestamp)} • ${esc(a.role)} ${esc(a.user_email)} • ${esc(a.action)} • ${esc(a.target)} ${esc(a.new_value)}</div>`).join('')}</div>`);
+  }
+  drawMap(); liveSharing();
+}
+
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-do]');
+  if (!b) return;
+  const {do: what, id, v} = b.dataset;
+  b.blur();
+  if (what === 'route') return showRoute(data.sos.find((s) => s.id == id));
+  if (what === 'stop') return act(`sos/${id}/stop`, {}, 'Live updates stopped. Your team can still see the last point.');
+  if (what === 'status') {
+    const note = v === 'Escalated' ? prompt('Why can you not reach them?') : '';
+    if (note !== null) act(`sos/${id}/status`, {status:v, note});
+  }
+  if (what === 'assign') act(`sos/${id}/assign`, {rescueId: $('team-' + id).value}, 'Team assigned');
+  if (what === 'close') {
+    const note = v === 'Rescued' ? '' : prompt('Reason for closing without rescue:');
+    if (note !== null) act(`sos/${id}/close`, {note});
+  }
+  if (what === 'priority') { const p = prompt('Priority: Critical, High, Medium or Low', v); if (p) act(`sos/${id}/priority`, {priority:p}); }
+  if (what === 'iassign') act(`incidents/${id}/assign`, {officerId: $('officer-' + id).value}, 'Officer assigned');
+  if (what === 'decide') {
+    b.disabled = true;
+    try {
+      const body = {status: $('d-' + id).value, notes: $('n-' + id).value};
+      if (me.role === 'field') Object.assign(body, await gps(), {photo: await shrink($('p-' + id))});
+      await act(`incidents/${id}/decide`, body, 'Submitted');
+    } catch (err) { say(err.message); }
+    b.disabled = false;
+  }
+  if (what === 'photo') {
+    try {
+      const {photo} = await api('photo/' + v);
+      if (/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo)) { const img = new Image(); img.className = 'photo'; img.src = photo; b.replaceWith(img); }
+    } catch (err) { say(err.message); }
+  }
+  if (what === 'active') act(`users/${id}/active`, {active: !!v});
+  if (what === 'reset') { const p = prompt('New password (8+ characters):'); if (p) act(`users/${id}/reset`, {password:p}, 'Password reset'); }
+});
+
+async function refresh() {
+  if (!me) return;
+  const next = await api('state');
+  if (!me || next.me.id !== me.id) return;
+  data = next; render();
+}
+
+async function boot() {
+  clearTimeout(timer);
+  if (watch !== null) { navigator.geolocation.clearWatch(watch); watch = null; }
+  try {
+    meta = await api('me'); me = meta.user;
+    if (!me) return authScreen();
+    $('auth').innerHTML = ''; layout(); await refresh();
+  } catch (e) { say(e.message); }
+  const tick = async () => { try { await refresh(); } catch (e) { say('Cannot update: ' + e.message); } if (me) timer = setTimeout(tick, 5000); };
+  if (me) timer = setTimeout(tick, 5000);
+}
+boot();
+</script>
+</body>
+</html>
