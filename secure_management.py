@@ -16,7 +16,9 @@ Not an official warning service. In an emergency call 112.
 import base64
 import datetime
 import gzip
+import hashlib
 import hmac
+import html
 import http.server
 import json
 import math
@@ -97,8 +99,42 @@ def init_database():
         authority_notes TEXT, created_at TEXT, pincode TEXT)""")
     conn.execute(f"""CREATE TABLE IF NOT EXISTS audit_logs (id {key}, timestamp TEXT, user_email TEXT, role TEXT,
         action TEXT, target TEXT, old_value TEXT, new_value TEXT, reason TEXT)""")
+    conn.execute(f"CREATE TABLE IF NOT EXISTS login_history (id {key}, username TEXT, role TEXT, logged_in_at TEXT)")
+    # Only a one-way fingerprint of each login session, so one login is saved once and stays deleted.
+    conn.execute("CREATE TABLE IF NOT EXISTS login_sessions_seen (fingerprint TEXT PRIMARY KEY)")
     conn.commit()
     conn.close()
+
+
+seen_logins = set()
+
+
+def record_login(handler):
+    """Saves who logged in (name, role, time). Passwords and session tokens are never stored."""
+    try:
+        user = portal.session_user(handler)
+        if not user:
+            return
+        user = dict(user)
+        name = next((str(user[k]) for k in ("username", "name", "sub", "email", "phone", "id") if user.get(k)), "unknown")
+        role = str(user.get("role") or "unknown")
+        token = handler.headers.get("Authorization") or handler.headers.get("Cookie") or ""
+        fingerprint = hashlib.sha256(("%s|%s|%s" % (name, role, token)).encode()).hexdigest()
+        if fingerprint in seen_logins:
+            return
+        conn = get_db_connection()
+        try:
+            new = conn.execute("INSERT INTO login_sessions_seen (fingerprint) VALUES (?) ON CONFLICT DO NOTHING",
+                               (fingerprint,)).rowcount
+            if new:
+                conn.execute("INSERT INTO login_history (username, role, logged_in_at) VALUES (?, ?, ?)",
+                             (name, role, datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")))
+            conn.commit()
+            seen_logins.add(fingerprint)
+        finally:
+            conn.close()
+    except Exception:
+        traceback.print_exc()  # saving the history must never stop anyone from using the site
 
 
 def calculate_priority(body: dict):
@@ -467,6 +503,67 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
         given = self.headers.get("Authorization", "")
         return bool(ADMIN_PASSWORD) and hmac.compare_digest(given.encode(), expected.encode())
 
+    def is_administrator(self) -> bool:
+        """Administration only: a portal admin login, or the ADMIN_PASSWORD. No localhost shortcut."""
+        user = portal.session_user(self)
+        if user and user["role"] == "admin":
+            return True
+        expected = "Basic " + base64.b64encode(("admin:" + ADMIN_PASSWORD).encode()).decode()
+        return bool(ADMIN_PASSWORD) and hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode())
+
+    def send_page(self, status: int, body: str, extra=()):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def login_history_page(self, method: str):
+        """/admin/logins: the administration can see and delete the login history."""
+        self.close_connection = True
+        if not self.is_administrator():
+            if self.too_many():
+                return self.send_page(429, "Too many requests. Wait a minute.")
+            if portal.session_user(self):
+                return self.send_page(403, "Administration login only.")
+            return self.send_page(401, "Administration login required.",
+                                  [("WWW-Authenticate", 'Basic realm="Administration", charset="UTF-8"')])
+        if method == "POST":
+            # Refuse deletes sent from other websites.
+            source = self.headers.get("Origin") or self.headers.get("Referer") or ""
+            if urllib.parse.urlparse(source).netloc != self.headers.get("Host"):
+                return self.send_page(403, "Request refused.")
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= MAX_BODY:
+                return self.send_page(400, "Invalid request.")
+            target = urllib.parse.parse_qs(self.rfile.read(length).decode()).get("id", [""])[0]
+            conn = get_db_connection()
+            if target == "all":
+                conn.execute("DELETE FROM login_history")
+            elif target.isdigit():
+                conn.execute("DELETE FROM login_history WHERE id = ?", (int(target),))
+            conn.commit()
+            conn.close()
+            return self.send_page(303, "", [("Location", "/admin/logins")])
+        conn = get_db_connection()
+        rows = conn.execute("SELECT id, username, role, logged_in_at FROM login_history ORDER BY id DESC LIMIT 500").fetchall()
+        conn.close()
+        button = ('<form method="post" action="/admin/logins" onsubmit="return confirm(\'Delete?\')">'
+                  '<input type="hidden" name="id" value="%s"><button>%s</button></form>')
+        lines = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            html.escape(r["username"]), html.escape(r["role"]), html.escape(r["logged_in_at"]),
+            button % (r["id"], "Delete")) for r in rows)
+        self.send_page(200, '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                       '<title>Login history</title><style>body{font-family:system-ui;margin:20px}td,th{border:1px solid #ccc;'
+                       'padding:8px;text-align:left}table{border-collapse:collapse}form{margin:0}</style>'
+                       '<h2>Login history</h2>' + (button % ("all", "Delete all")) +
+                       '<br><table><tr><th>Name</th><th>Role</th><th>Login time (IST)</th><th></th></tr>' +
+                       lines + '</table>' + ("" if rows else "<p>No logins saved yet.</p>"))
+
     def current_user(self):
         return {"sub": "operator", "role": "ADMIN"} if self.is_operator() else {"sub": "visitor", "role": "CITIZEN"}
 
@@ -504,6 +601,9 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
 
     def guard(self, method: str, action):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/admin/logins":
+            return self.login_history_page(method)
+        record_login(self)
         if path == "/portal" or path == "/portal/" or path.startswith("/api/p/"):
             return portal.handle(self, method)
         try:
