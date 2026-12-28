@@ -1612,11 +1612,32 @@ ASSETS['js/app.js'] = r'''(() => {
   }
 
   let pinRequest = 0;
+
+  // Used when the server cannot get the forecast: ask Open-Meteo from the visitor's own browser.
+  // Same scale as rain_percent() in Python. Returns null if there is no data.
+  async function browserRain([lat, lng]) {
+    try {
+      const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&daily=precipitation_sum&forecast_days=3&timezone=Asia%2FKolkata`);
+      if (!r.ok) return null;
+      const w = (await r.json()).daily;
+      const days = w.time.map((t, i) => [t, w.precipitation_sum[i]]).filter((x) => x[1] != null);
+      if (!days.length) return null;
+      const [date, mm] = days.reduce((a, b) => (b[1] > a[1] ? b : a));
+      const steps = [[0, 0], [64.5, 40], [115.6, 60], [204.5, 80], [300, 100]];
+      let percent = 100;
+      for (let i = 0; i < steps.length - 1; i++) {
+        const [a, x] = steps[i], [b, y] = steps[i + 1];
+        if (mm < b) { percent = Math.floor(x + (y - x) * (mm - a) / (b - a)); break; }
+      }
+      return { percent, reasons: [`Highest forecast: ${mm.toFixed(1)} mm on ${date}`], fetched_at: new Date().toISOString() };
+    } catch (e) { return null; }
+  }
   async function checkPin(pin) {
     const mine = ++pinRequest, box = $('pin-result');
     box.innerHTML = '<div class="text-slate-400">Searching…</div>'; show('pin-result');
     let d;
     try { d = await api(`/api/pin/${encodeURIComponent(pin)}`); } catch (e) { box.textContent = e.message; return; }
+    if (!d.rain && d.coords) d.rain = await browserRain(d.coords);
     if (mine !== pinRequest) return;
     pinData = d;
     openTab('tab-map');
