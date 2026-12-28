@@ -1364,6 +1364,14 @@ code, pre, .font-mono {
   background: #0b1329 !important;
 }
 
+/* Dark map and glowing risk markers */
+#leaflet-map .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) grayscale(0.7) brightness(0.85); }
+.risk-pin { display: flex; align-items: center; justify-content: center; border-radius: 50%; border: 3px solid var(--risk); background: rgba(0, 0, 0, 0.25); box-shadow: 0 0 14px 5px var(--risk); }
+.risk-pin span { background: #0b1329; color: #fff; font-size: 11px; font-weight: 800; padding: 1px 4px; border-radius: 6px; }
+.risk-yellow { --risk: #facc15; }
+.risk-orange { --risk: #f97316; }
+.risk-red { --risk: #ef4444; }
+
 /* Custom Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -1526,7 +1534,9 @@ ASSETS['js/app.js'] = r'''(() => {
     layer.clearLayers();
     d.areas.forEach((a) => {
       const key = `${a.state}|${a.name}`;
-      const m = L.circleMarker(a.coords, { radius: 9, color: riskColor(a.risk), fillOpacity: 0.7 })
+      const band = a.risk >= 80 ? 'red' : a.risk >= 60 ? 'orange' : 'yellow';
+      const icon = L.divIcon({ className: `risk-pin risk-${band}`, html: `<span>${a.risk}%</span>`, iconSize: [40, 40] });
+      const m = L.marker(a.coords, { icon, zIndexOffset: a.risk * 10, title: `${a.name}: ${a.risk}%` })
         .bindPopup(areaDetails(a, d.time)).addTo(layer);
       m.on('click', () => map.flyTo(a.coords, Math.max(map.getZoom(), 10)));
       m.on('popupopen', () => { openArea = key; });
