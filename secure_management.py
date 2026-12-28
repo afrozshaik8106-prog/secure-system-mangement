@@ -186,7 +186,7 @@ def rain_risk(forecast):
     elev = forecast.get("elevation_m")
     if elev is not None:
         reasons.append(f"Ground height about {elev:.0f} m above sea level" + (": low land, water may collect" if elev < 10 else ""))
-    return {"level": level, "reasons": reasons, "fetched_at": forecast["fetched_at"]}
+    return {"level": level, "percent": rain_percent(mm), "reasons": reasons, "fetched_at": forecast["fetched_at"]}
 
 
 def km_between(a, b, c, d):
@@ -1521,7 +1521,7 @@ ASSETS['js/app.js'] = r'''(() => {
     }
   }
 
-  const riskColor = (r) => (r >= 80 ? '#ef4444' : r >= 60 ? '#f97316' : r >= 40 ? '#facc15' : '#22c55e');
+  const riskColor = (r) => (r >= 60 ? '#ef4444' : r >= 40 ? '#facc15' : '#22c55e');
   let openArea = null;
   let rainTimer = null;
 
@@ -1559,7 +1559,7 @@ ASSETS['js/app.js'] = r'''(() => {
     layer.clearLayers();
     d.areas.forEach((a) => {
       const key = `${a.state}|${a.name}`;
-      const band = a.risk >= 80 ? 'red' : a.risk >= 60 ? 'orange' : a.risk >= 40 ? 'yellow' : 'green';
+      const band = a.risk >= 60 ? 'red' : a.risk >= 40 ? 'yellow' : 'green';
       const icon = L.divIcon({ className: `risk-pin risk-${band}`, html: `<span>${a.risk}%</span>`, iconSize: band === 'green' ? [24, 24] : [40, 40] });
       const m = L.marker(a.coords, { icon, zIndexOffset: a.risk * 10, title: `${a.name}: ${a.risk}%` })
         .bindPopup(areaDetails(a, a.t)).addTo(layer);
@@ -1569,7 +1569,7 @@ ASSETS['js/app.js'] = r'''(() => {
       if (key === reopen) m.openPopup();
     });
     text('rain-note', d.areas.length
-      ? `${d.areas.length} of ${d.total} districts shown; ${d.areas.filter((a) => a.risk >= 40).length} at 40% or more. Green 0-39, yellow 40-59, orange 60-79, red 80-100.${d.loading ? ' Loading more…' : ''} Latest check ${when(d.time)} (Open-Meteo).`
+      ? `${d.areas.length} of ${d.total} districts shown; ${d.areas.filter((a) => a.risk >= 40).length} at 40% or more. Green 0-39, yellow 40-59, red 60-100.${d.loading ? ' Loading more…' : ''} Latest check ${when(d.time)} (Open-Meteo).`
       : d.loading ? 'Loading district rain risk…' : 'District rain forecast is unavailable right now. This does not mean there is no risk.');
     clearTimeout(rainTimer);
     if (d.loading) rainTimer = setTimeout(loadRain, 15000);
@@ -1621,19 +1621,21 @@ ASSETS['js/app.js'] = r'''(() => {
     pinData = d;
     openTab('tab-map');
     text('current-location-pill', `${d.name} ${d.pincode}, ${d.state}`);
-    const level = d.rain ? d.rain.level : 'No data';
-    text('hud-risk-score-label', level);
-    $('hud-risk-score-label').style.color = d.rain ? COLOR[level] : '#94a3b8';
+    const pct = d.rain ? d.rain.percent : null;
+    const level = pct == null ? 'No data' : pct >= 60 ? 'High' : pct >= 40 ? 'Moderate' : 'Low';
+    const tone = { High: '#ef4444', Moderate: '#facc15', Low: '#22c55e' }[level] || '#94a3b8';
+    text('hud-risk-score-label', pct == null ? level : `${pct}% ${level}`);
+    $('hud-risk-score-label').style.color = tone;
     text('hud-risk-score-val', d.real ? `${d.real.score}/100` : '--');
     let html = `<div class="text-sm font-bold text-white">${esc(d.name)} - ${esc(d.pincode)}</div><div class="text-slate-400">${esc([d.mandal, d.district, d.state].filter(Boolean).join(', '))}</div>`;
     if (d.real) html += `<div class="border border-cyan-500/40 rounded-lg p-2"><div class="text-cyan-300 font-bold">Weather and river score</div>${realBody(d.real)}</div>`;
-    if (d.rain) html += `<div><b style="color:${COLOR[level]}">Rain risk: ${esc(level)}</b><ul class="list-disc pl-4">${d.rain.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul><span class="text-slate-500">Open-Meteo.com, saved ${esc(new Date(d.rain.fetched_at).toLocaleString())}</span></div>`;
+    if (d.rain) html += `<div><b class="text-2xl" style="color:${tone}">Rain risk: ${pct}% (${level})</b><ul class="list-disc pl-4">${d.rain.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul><span class="text-slate-500">Open-Meteo.com, saved ${esc(new Date(d.rain.fetched_at).toLocaleString())}</span></div>`;
     if (!d.rain && !d.real) html += '<div class="text-amber-400">No weather data for this PIN code right now. This does not mean the area is safe.</div>';
     if (!d.coords) html += '<div class="text-amber-400">Map position is not available for this PIN code.</div>';
     box.innerHTML = html + '<div class="text-slate-400">Our own formula, not an official warning. In danger, call 112.</div>';
     if (pinMark) pinMark.remove();
     if (d.coords) {
-      pinMark = L.circleMarker(d.coords, { radius: 16, color: d.rain ? COLOR[level] : '#64748b', weight: 4, fillOpacity: 0.3 }).bindTooltip(`${esc(d.name)} ${esc(d.pincode)}`).addTo(map);
+      pinMark = L.circleMarker(d.coords, { radius: 16, color: tone, weight: 4, fillOpacity: 0.3 }).bindTooltip(`${esc(d.name)} ${esc(d.pincode)}${pct == null ? '' : `: ${pct}% ${level}`}`, { permanent: true, direction: 'top' }).addTo(map);
       setTimeout(() => { map.invalidateSize(); map.setView(d.coords, 13); }, 80);
     }
     live(); hospitals(); if (operator) emergencies();
