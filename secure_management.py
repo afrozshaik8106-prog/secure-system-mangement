@@ -4,7 +4,11 @@ SECURE MANAGEMENT - flood safety website (Python standard library only)
 
 Run:   python3 secure_management.py      then open http://localhost:8000
 Host:  set HOST=0.0.0.0 (for example on Render). Visitors get PIN code, weather, hospital
-       and safety pages. Help requests work only on the computer running the server.
+       and safety pages, and can record a help request. The list of requests needs the operator
+       login (/api/login, user "admin", password from ADMIN_PASSWORD).
+
+Data:  with DATABASE_URL set, requests are stored in PostgreSQL (needs psycopg). Without it,
+       a local SQLite file is used, which is allowed only when running on your own computer.
 
 Not an official warning service. In an emergency call 112.
 """
@@ -12,6 +16,7 @@ Not an official warning service. In an emergency call 112.
 import base64
 import datetime
 import gzip
+import hmac
 import http.server
 import json
 import math
@@ -27,9 +32,16 @@ import traceback
 import urllib.parse
 import urllib.request
 
+import portal
+
 PORT = int(os.environ.get("PORT", sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8000))
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_data.db")
 HOST = os.environ.get("HOST", "127.0.0.1")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+if DATABASE_URL:
+    import psycopg
+    from psycopg.rows import dict_row
 MAX_BODY = 65536
 TILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tile_cache")
 RAIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rain_cache")
@@ -60,22 +72,31 @@ def add_audit(cursor, user, action, target, new_value):
     cursor.execute("INSERT INTO audit_logs (timestamp, user_email, role, action, target, new_value, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
                    (utc_now(), user["sub"], user["role"], action, target, new_value, ""))
 
+if DATABASE_URL:
+    class Cursor(psycopg.Cursor):
+        """Lets the same queries, written with ? marks, run on PostgreSQL."""
+        def execute(self, query, params=None, **kw):
+            return super().execute(query.replace("?", "%s"), params, **kw)
+
+
 def get_db_connection():
+    if DATABASE_URL:
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row, cursor_factory=Cursor, connect_timeout=15)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_database():
+    key = "SERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY"
+    score = "DOUBLE PRECISION" if DATABASE_URL else "REAL"
     conn = get_db_connection()
-    conn.executescript("""
-    CREATE TABLE IF NOT EXISTS emergencies (id INTEGER PRIMARY KEY, request_code TEXT, location_name TEXT, caller TEXT,
-        hazard_type TEXT, priority TEXT, priority_score REAL, allocated_resource TEXT, resource_details TEXT, status TEXT,
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS emergencies (id {key}, request_code TEXT, location_name TEXT, caller TEXT,
+        hazard_type TEXT, priority TEXT, priority_score {score}, allocated_resource TEXT, resource_details TEXT, status TEXT,
         people_affected INTEGER, waiting_minutes INTEGER, is_overridden INTEGER, authority_decision TEXT,
-        authority_notes TEXT, created_at TEXT, pincode TEXT);
-    CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, timestamp TEXT, user_email TEXT, role TEXT,
-        action TEXT, target TEXT, old_value TEXT, new_value TEXT, reason TEXT);
-    """)
+        authority_notes TEXT, created_at TEXT, pincode TEXT)""")
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS audit_logs (id {key}, timestamp TEXT, user_email TEXT, role TEXT,
+        action TEXT, target TEXT, old_value TEXT, new_value TEXT, reason TEXT)""")
     conn.commit()
     conn.close()
 
@@ -390,8 +411,16 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
         host = self.headers.get("Host", "").rsplit(":", 1)[0]
         return self.client_address[0] == "127.0.0.1" and host in ("localhost", "127.0.0.1")
 
+    def is_operator(self) -> bool:
+        user = portal.session_user(self)
+        if self.is_local() or (user and user["role"] == "admin"):
+            return True
+        expected = "Basic " + base64.b64encode(("admin:" + ADMIN_PASSWORD).encode()).decode()
+        given = self.headers.get("Authorization", "")
+        return bool(ADMIN_PASSWORD) and hmac.compare_digest(given.encode(), expected.encode())
+
     def current_user(self):
-        return {"sub": "operator", "role": "ADMIN"} if self.is_local() else {"sub": "visitor", "role": "CITIZEN"}
+        return {"sub": "operator", "role": "ADMIN"} if self.is_operator() else {"sub": "visitor", "role": "CITIZEN"}
 
     def too_many(self) -> bool:
         """60 lookups a minute per visitor, to protect the free services this site depends on."""
@@ -407,17 +436,19 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
     def allowed(self, method: str, path: str) -> bool:
         if not path.startswith("/api/"):
             return True
+        operator = self.is_operator()
         if method != "GET":
             # Other websites cannot send JSON here without permission, which is never given.
             origin = self.headers.get("Origin")
             same_site = not origin or urllib.parse.urlparse(origin).netloc == self.headers.get("Host")
-            ok = same_site and self.headers.get("Content-Type", "").startswith("application/json") and self.is_local()
+            public_ok = method == "POST" and path == "/api/emergencies"
+            ok = same_site and self.headers.get("Content-Type", "").startswith("application/json") and (operator or public_ok)
         else:
-            ok = self.is_local() or path not in ("/api/emergencies", "/api/audit", "/api/events")
+            ok = operator or path not in ("/api/emergencies", "/api/audit", "/api/events")
         if not ok:
             self.close_connection = True
-            self.send_json(403, {"error": "Only available on the computer running the server"})
-        elif not self.is_local() and self.too_many():
+            self.send_json(403, {"error": "Operator login required"})
+        elif not operator and self.too_many():
             self.close_connection = True
             self.send_json(429, {"error": "Too many requests. Wait a minute and try again."})
             ok = False
@@ -425,6 +456,8 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
 
     def guard(self, method: str, action):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/portal" or path == "/portal/" or path.startswith("/api/p/"):
+            return portal.handle(self, method)
         try:
             if self.allowed(method, path):
                 action()
@@ -458,6 +491,18 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         may_fetch = self.is_local() or PUBLIC
+
+        if path == "/api/me":
+            return self.send_json(200, {"operator": self.is_operator()})
+
+        # The browser asks for the password here and then sends it with every /api/ request.
+        if path == "/api/login":
+            ok = self.is_operator()
+            self.send_response(302 if ok else 401)
+            self.send_header("Location" if ok else "WWW-Authenticate", "/" if ok else 'Basic realm="Operator"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         # Real-Time SSE Endpoint
         if path == "/api/events":
@@ -552,9 +597,9 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
         body = self.parse_body()
 
         if path == "/api/emergencies":
-            loc_name = str(body.get("locationName") or "").strip()[:200]
-            caller = str(body.get("caller") or "").strip()[:60]
-            hazard = str(body.get("hazardType") or "").strip()[:100]
+            loc_name = str(body.get("locationName") or "").replace("\x00", "").strip()[:200]
+            caller = str(body.get("caller") or "").replace("\x00", "").strip()[:60]
+            hazard = str(body.get("hazardType") or "").replace("\x00", "").strip()[:100]
             people = int(body.get("peopleAffected") or 0)
             waiting = int(body.get("waitingMinutes") or 0)
             if not (loc_name and caller and hazard and 1 <= people <= 500 and 0 <= waiting <= 10000):
@@ -569,11 +614,11 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
             INSERT INTO emergencies (request_code, location_name, caller, hazard_type, priority, priority_score,
                                      allocated_resource, resource_details, status, people_affected, waiting_minutes,
                                      is_overridden, authority_decision, authority_notes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
             ("", loc_name, caller, hazard, calc["priority"], calc["priority_score"],
              calc["allocated_resource"], "Not yet assigned", "Pending", people, waiting,
              0, None, None, created_at))
-            new_id = c.lastrowid
+            new_id = c.fetchone()["id"]
             c.execute("UPDATE emergencies SET pincode = ? WHERE id = ?", (str(body.get("pincode") or "")[:6], new_id))
             req_code = f"REQ-{new_id}"
             c.execute("UPDATE emergencies SET request_code = ? WHERE id = ?", (req_code, new_id))
@@ -716,7 +761,12 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
+    if PUBLIC and not DATABASE_URL:
+        sys.exit("Set DATABASE_URL: a hosted server loses its local files, so requests would be lost.")
     init_database()
+    portal.init(get_db_connection, bool(DATABASE_URL), PUBLIC, ADMIN_PASSWORD)
+    if not ADMIN_PASSWORD:
+        print("Set ADMIN_PASSWORD to create the first portal administrator.")
     print(f"Secure Management is running on http://localhost:{PORT}")
     server = ThreadedHTTPServer((HOST, PORT), SecureManagementHandler)
     try:
@@ -780,6 +830,7 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
         Weather, rain risk, nearby hospitals, safety guide and helplines.
       </p>
 
+      <a href="/portal" class="px-8 py-3.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-extrabold text-sm sm:text-base">🆘 Login / SOS</a>
       <button id="enter-system-btn" class="px-8 py-3.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-extrabold text-sm sm:text-base tracking-wide shadow-xl shadow-cyan-500/25 border border-cyan-300/40 transform hover:scale-105 transition flex items-center space-x-3">
         <span>ENTER SECURE MANAGEMENT</span>
         <span>→</span>
@@ -827,6 +878,7 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
       <div class="flex items-center flex-wrap gap-2 text-xs">
         
         <!-- LOCATION BUTTON (Requirement #5) -->
+        <a href="/portal" class="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold border border-red-400/40">🆘 LOGIN / SOS</a>
         <button id="open-location-btn" class="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-bold flex items-center space-x-1.5 transition shadow-lg shadow-cyan-900/40 border border-cyan-400/40">
           <span>📍</span>
           <span>LOCATION</span>
@@ -1020,10 +1072,10 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
           <h4 class="font-bold text-cyan-300 text-sm">Emergency kit checklist <span id="kit-count" class="text-emerald-400"></span></h4>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2"><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="0">Drinking water</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="1">Dry food</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="2">Medicines and first aid</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="3">Torch and batteries</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="4">Power bank</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="5">ID and important documents</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="6">Whistle</label><label class="flex items-center gap-2"><input type="checkbox" class="kit-item" value="7">Extra clothes</label></div>
         </div>
-        <p class="visitor-only text-xs text-amber-400">This website cannot receive rescue requests. Call 112.</p>
-        <form id="help-form" class="operator-only hidden bg-slate-900/80 p-4 rounded-lg border border-slate-800 space-y-2">
+        <p class="text-xs text-amber-400">Requests sent here are only recorded and may not be seen in time. In danger, call 112.</p>
+        <form id="help-form" class="bg-slate-900/80 p-4 rounded-lg border border-slate-800 space-y-2">
           <h4 class="font-bold text-cyan-300 text-sm">Record a help request</h4>
-          <p class="text-amber-400">This is only a record on this computer. It does not reach rescuers. In danger, call 112.</p>
+          <p class="text-amber-400">This is only a record for the site operator. It does not reach rescuers. In danger, call 112.</p>
           <input id="help-place" required maxlength="100" placeholder="Street / landmark" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
           <input id="help-name" required maxlength="60" placeholder="Your name" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
           <select id="help-type" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white"><option>Person trapped by water</option><option>ICU / oxygen patient</option><option>Child or drowning risk</option><option>Building collapse</option><option>Power substation failure</option><option>Road cut off</option></select>
@@ -1354,6 +1406,7 @@ ASSETS['js/app.js'] = r'''(() => {
 
   // Requests and reports are for the person running the server. Visitors get the public lookups.
   const local = ['localhost', '127.0.0.1'].includes(location.hostname);
+  let operator = local;
   let pinData = null, pins = null, map = null, layer = null, pinMark = null, siren = false, overrideId = null, started = false;
 
   const text = (id, v) => { if ($(id)) $(id).textContent = v; };
@@ -1378,14 +1431,15 @@ ASSETS['js/app.js'] = r'''(() => {
   async function start() {
     if (started) return;
     started = true;
-    text('user-role-badge', local ? 'OPERATOR' : 'PUBLIC');
-    text('user-name-display', local ? 'This computer' : 'Visitor');
-    document.querySelectorAll('.operator-only').forEach((el) => el.classList.toggle('hidden', !local));
-    document.querySelectorAll('.visitor-only').forEach((el) => el.classList.toggle('hidden', local));
+    try { operator = (await api('/api/me')).operator; } catch (e) {}
+    text('user-role-badge', operator ? 'OPERATOR' : 'PUBLIC');
+    text('user-name-display', local ? 'This computer' : operator ? 'Logged in' : 'Visitor');
+    document.querySelectorAll('.operator-only').forEach((el) => el.classList.toggle('hidden', !operator));
+    document.querySelectorAll('.visitor-only').forEach((el) => el.classList.toggle('hidden', operator));
     openTab('tab-map');
     renderMap();
     loadRain();
-    if (local) {
+    if (operator) {
       new EventSource('/api/events').addEventListener('refresh', () => operatorData());
       await operatorData();
     }
@@ -1475,7 +1529,7 @@ ASSETS['js/app.js'] = r'''(() => {
       pinMark = L.circleMarker(d.coords, { radius: 16, color: d.rain ? COLOR[level] : '#64748b', weight: 4, fillOpacity: 0.3 }).bindTooltip(`${esc(d.name)} ${esc(d.pincode)}`).addTo(map);
       setTimeout(() => { map.invalidateSize(); map.setView(d.coords, 13); }, 80);
     }
-    live(); hospitals(); if (local) emergencies();
+    live(); hospitals(); if (operator) emergencies();
   }
 
   async function emergencies() {
@@ -1551,7 +1605,7 @@ ASSETS['js/app.js'] = r'''(() => {
       caller: $('help-name').value, hazardType: $('help-type').value, peopleAffected: Number($('help-people').value),
       locationRisk: pinData && pinData.real ? pinData.real.score : 50 });
     text('help-result', `Recorded as ${r.requestCode}, priority ${r.priority}. Call 112 for rescue.`);
-    ev.target.reset(); operatorData();
+    ev.target.reset(); if (operator) operatorData();
   });
   $('cancel-override-btn').addEventListener('click', () => show('manual-override-modal', false));
   $('confirm-override-btn').addEventListener('click', async () => {
