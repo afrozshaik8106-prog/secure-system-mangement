@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0891b2">
+<link rel="manifest" href="/manifest.json">
 <title>Secure Management Portal</title>
 <link rel="stylesheet" href="/css/vendor.css">
 <script src="/js/vendor.js"></script>
@@ -11,7 +13,10 @@
   header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;padding:10px 16px;background:#0b1329;border-bottom:1px solid #1e293b}
   main{max-width:1100px;margin:auto;padding:14px}
   h2{font-size:16px;font-weight:800;color:#67e8f9;margin:0 0 8px}
-  section{background:#0d1530;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-bottom:14px}
+  section{background:#0d1530;border:1px solid #1e293b;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 4px 16px rgba(0,0,0,.25);scroll-margin-top:64px}
+  .nav-tabs{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;gap:6px;background:rgba(6,11,24,.92);backdrop-filter:blur(8px);padding:10px 0;margin-bottom:12px;border-bottom:1px solid #1e293b}
+  .nav-tabs a{background:#0f172a;color:#94a3b8;border:1px solid #1e293b;border-radius:99px;padding:6px 14px;font-size:13px;font-weight:600;text-decoration:none;transition:all .15s}
+  .nav-tabs a:hover,.nav-tabs a.active{background:#0891b2;color:#fff;border-color:#0891b2}
   .card{background:#0a1022;border:1px solid #1e293b;border-radius:8px;padding:10px;margin:8px 0;overflow-wrap:anywhere}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
   input,select,textarea{width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px;color:#fff}
@@ -21,8 +26,31 @@
   button.sos{background:#dc2626;font-size:20px;width:100%;padding:16px}
   .tag{display:inline-block;border:1px solid #0e7490;border-radius:99px;padding:0 8px;font-size:12px;color:#67e8f9}
   .warn{color:#fbbf24;font-size:12px}.muted{color:#94a3b8;font-size:12px}
-  #map{height:380px;border-radius:8px}
-  #msg{position:fixed;bottom:12px;left:12px;right:12px;max-width:600px;margin:auto;background:#1e293b;border:1px solid #67e8f9;border-radius:8px;padding:10px;z-index:2000}
+  #map{height:440px;border-radius:10px;border:1px solid #1e293b}
+  .split-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px;align-items:start;margin-bottom:14px}
+  .split-grid section{margin-bottom:0}
+  .col-stack{display:flex;flex-direction:column;gap:10px}
+  #msg{position:fixed;bottom:18px;right:18px;left:18px;max-width:440px;margin:auto;background:rgba(15,23,42,.95);backdrop-filter:blur(10px);border:1px solid #0891b2;border-left:4px solid #22d3ee;border-radius:12px;padding:12px 16px;z-index:2000;box-shadow:0 12px 32px rgba(0,0,0,.5);display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:500;animation:toastIn .2s ease-out}
+  #msg[hidden]{display:none}
+  #msg.err{border-color:#ef4444;border-left-color:#ef4444}
+  #msg .close{background:transparent;border:0;color:#94a3b8;font-size:18px;line-height:1;padding:0 4px;margin:0;cursor:pointer}
+  #msg .close:hover{color:#fff}
+  @keyframes toastIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+  #modal-bg{position:fixed;inset:0;background:rgba(2,6,23,.75);backdrop-filter:blur(4px);z-index:3000;display:flex;align-items:center;justify-content:center;padding:16px}
+  #modal-bg[hidden]{display:none}
+  #modal-box{background:#0d1530;border:1px solid #1e293b;border-radius:14px;padding:18px;width:100%;max-width:400px;box-shadow:0 16px 40px rgba(0,0,0,.6);animation:toastIn .18s ease-out}
+  #modal-box h3{margin:0 0 12px;font-size:16px;color:#67e8f9}
+  #modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+  @media (max-width: 640px) {
+    main{padding:10px}
+    header{padding:10px 12px}
+    .nav-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+    .nav-tabs::-webkit-scrollbar{display:none}
+    .nav-tabs a{white-space:nowrap;flex-shrink:0}
+    .split-grid{grid-template-columns:1fr}
+    #map{height:300px}
+    button,.btn{min-height:40px}
+  }
   img.photo{max-width:100%;max-height:320px;border-radius:8px;display:block;margin-top:6px}
 </style>
 </head>
@@ -37,15 +65,48 @@
   <div id="dash"></div>
 </main>
 <div id="msg" hidden></div>
+<div id="modal-bg" hidden>
+  <form id="modal-box">
+    <h3 id="modal-title"></h3>
+    <div id="modal-body"></div>
+    <div id="modal-actions">
+      <button type="button" class="alt" id="modal-cancel">Cancel</button>
+      <button type="submit">OK</button>
+    </div>
+  </form>
+</div>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const when = (t) => t ? new Date(t).toLocaleString('en-IN') : '';
 const ROLE = {citizen:'Citizen', rescue:'Rescue Team', field:'Field Officer', admin:'Administrator'};
-let me = null, data = null, meta = null, pins = null, timer = null, watch = null, watchSos = null, lastSent = 0, lastHtml = {}, map = null, layer = null, fitted = false;
+let me = null, data = null, meta = null, pins = null, hospitals = [], weather = null, myPos = null, timer = null, watch = null, watchSos = null, lastSent = 0, lastHtml = {}, map = null, layer = null, fitted = false;
 
-function say(text) { const m = $('msg'); m.textContent = text; m.hidden = false; clearTimeout(say.t); say.t = setTimeout(() => m.hidden = true, 6000); }
+function askModal(title, def = '', choices = null, type = 'text') {
+  return new Promise((resolve) => {
+    const bg = $('modal-bg'), box = $('modal-box'), body = $('modal-body');
+    $('modal-title').textContent = title;
+    body.innerHTML = choices
+      ? `<select id="modal-in">${choices.map((c) => `<option value="${esc(c)}" ${c === def ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`
+      : `<input id="modal-in" type="${type}" value="${esc(def)}" required>`;
+    bg.hidden = false;
+    const inp = $('modal-in'); inp.focus();
+    const done = (val) => { bg.hidden = true; bg.onclick = null; box.onsubmit = null; $('modal-cancel').onclick = null; resolve(val); };
+    $('modal-cancel').onclick = () => done(null);
+    bg.onclick = (e) => { if (e.target === bg) done(null); };
+    box.onsubmit = (e) => { e.preventDefault(); done(inp.value); };
+  });
+}
+function say(text) {
+  const m = $('msg');
+  const isErr = /fail|error|wrong|cannot|needed|outside|large|invalid|suspended/i.test(text);
+  m.className = isErr ? 'err' : '';
+  m.innerHTML = `<span>${isErr ? '⚠️' : '✅'} ${esc(text)}</span><button type="button" class="close" aria-label="Close" onclick="this.parentElement.hidden=true">×</button>`;
+  m.hidden = false;
+  clearTimeout(say.t);
+  say.t = setTimeout(() => m.hidden = true, 6000);
+}
 
 async function api(path, body) {
   const res = await fetch('/api/p/' + path, body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
@@ -101,22 +162,24 @@ async function wireLocation(f, value = {}) {
 }
 
 // ---------- login / registration ----------
-function authScreen(role = 'citizen', registering = false) {
+function authScreen(role = 'citizen') {
   $('dash').innerHTML = ''; $('who').innerHTML = '<a class="btn alt" href="/">Home</a>';
   $('auth').innerHTML = `<section><h2>Login as</h2>${Object.entries(ROLE).map(([k, v]) => `<button type="button" class="${k === role ? '' : 'alt'}" data-role="${k}">${v}</button>`).join('')}
-    ${registering ? `<form id="reg" class="grid" style="margin-top:12px">${field('name','Full name','text','required maxlength="60"')}${field('mobile','Mobile number','tel','required pattern="[6-9][0-9]{9}"')}${field('email','Email (optional)','email')}
-      ${field('password','Password (8+ characters)','password','required minlength="8"')}${field('confirm','Confirm password','password','required')}${locationFields()}<div><button>Create account</button> <button type="button" class="alt" id="back">Back to login</button></div></form>
-      <p class="warn">Mobile OTP is not set up yet, so numbers are not verified.</p>`
-    : `<form id="login" class="grid" style="margin-top:12px">${field('mobile', role === 'admin' ? 'Mobile number or "admin"' : 'Mobile number','text','required maxlength="10" autocomplete="username"')}${field('password','Password','password','required autocomplete="current-password"')}<div><button>Login</button>${role === 'citizen' ? ' <button type="button" class="alt" id="new">New citizen? Register</button>' : ''}</div></form>
-      <p class="muted">${role === 'citizen' ? 'Forgot password? Ask an Administrator to reset it.' : 'This account is created by an Administrator. Forgot password? Ask them to reset it.'}</p>`}</section>`;
+    ${role === 'citizen'
+      ? `<div style="margin-top:12px"><button type="button" id="guest-citizen">Continue as Citizen</button></div><p class="muted">No login required for Citizens.</p>`
+      : `<form id="login" class="grid" style="margin-top:12px">${field('mobile', role === 'admin' ? 'Mobile number or "admin"' : 'Mobile number','text','required maxlength="10" autocomplete="username"')}${field('password','Password','password','required autocomplete="current-password"')}<div><button>Login</button></div></form>
+      <p class="muted">This account is created by an Administrator. Forgot password? Ask them to reset it.</p>`}</section>`;
   $('auth').querySelectorAll('[data-role]').forEach((b) => b.onclick = () => authScreen(b.dataset.role));
-  if ($('new')) $('new').onclick = () => authScreen('citizen', true);
-  if ($('back')) $('back').onclick = () => authScreen('citizen');
-  const f = $('reg') || $('login');
-  if (registering) wireLocation(f);
+  if ($('guest-citizen')) {
+    $('guest-citizen').onclick = async () => {
+      try { me = (await api('login', {role: 'citizen'})).user; boot(); } catch (err) { say(err.message); }
+    };
+    return;
+  }
+  const f = $('login');
   f.onsubmit = async (e) => {
     e.preventDefault();
-    try { me = (await api(registering ? 'register' : 'login', {...form(f), role})).user; boot(); } catch (err) { say(err.message); }
+    try { me = (await api('login', {...form(f), role})).user; boot(); } catch (err) { say(err.message); }
   };
 }
 
@@ -130,12 +193,13 @@ function layout() {
   const reportForm = (title) => `<section><h2>${title}</h2><form id="report" class="grid">${select('category','Category',meta.categories.map((c) => [c, c]))}${field('title','Title','text','required maxlength="120"')}
     <label>Description<textarea name="description" maxlength="1000"></textarea></label>${locationFields()}<label>Photo (optional)<input type="file" accept="image/*" id="report-photo"></label>
     <label><input type="checkbox" id="report-gps" checked style="width:auto"> Attach my current GPS location</label><div><button>Submit report</button></div></form></section>`;
-  const mapBox = `<section><h2>Map</h2><div id="map"></div><p class="muted">Red: SOS • Yellow: incident • Green: you</p></section>`;
+  const mapBox = `<section><h2>Map</h2><div id="map-weather" class="muted" style="margin-bottom:6px"></div><div id="map"></div><p class="muted">Red: SOS • Yellow: incident • Blue: hospital • Green: you</p></section>`;
   let html = '';
   if (me.role === 'citizen') {
-    html = `<section><h2>Emergency SOS</h2><form id="sos" class="grid">${select('kind','Emergency type',meta.sosTypes.map((c) => [c, c]))}<label>Description<textarea name="description" maxlength="500"></textarea></label><label>Photo (optional)<input type="file" accept="image/*" id="sos-photo"></label></form>
+    html = `<div class="split-grid"><div class="col-stack"><section><h2>Emergency SOS</h2><form id="sos" class="grid">${select('kind','Emergency type',meta.sosTypes.map((c) => [c, c]))}<label>Description<textarea name="description" maxlength="500"></textarea></label><label>Photo (optional)<input type="file" accept="image/*" id="sos-photo"></label></form>
       <button class="sos" id="sos-btn">🆘 SEND SOS</button><p class="warn">SOS reaches this site's Administrator only. It does not call police, ambulance or 112.</p></section>`
-      + box('my-sos','My SOS requests') + box('near','Weather and nearby hospitals','<button class="alt" id="near-btn">Show for my location</button>') + mapBox + reportForm('Report an incident') + box('incidents','Verified and my reports') + account;
+      + box('near','Weather and nearby hospitals','<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px"><label style="display:inline-flex;align-items:center;gap:6px">Range (km): <input type="number" id="near-km" value="25" min="1" max="100" style="width:72px"></label><button class="alt" id="near-btn">Show for my location</button></div>')
+      + `</div><div class="col-stack">` + box('my-sos','My SOS requests') + mapBox + `</div></div>` + reportForm('Report an incident') + box('incidents','Verified and my reports') + account;
   } else if (me.role === 'rescue') {
     html = box('my-sos','Assigned emergency requests') + box('route','Route','<p class="muted">Choose "Show route" on a request.</p>') + mapBox + box('near','Nearby hospitals','<button class="alt" id="near-btn">Show for my location</button>') + box('incidents','Verified flood and road warnings') + account;
   } else if (me.role === 'field') {
@@ -145,7 +209,20 @@ function layout() {
       + `<section><h2>Create staff account</h2><form id="staff" class="grid">${select('role','Role',[['rescue','Rescue Team'],['field','Field Officer'],['admin','Administrator']])}${field('name','Name','text','required')}${field('mobile','Mobile number','tel','required pattern="[6-9][0-9]{9}"')}${field('password','Temporary password','password','required minlength="8" autocomplete="new-password"')}<div><button>Create</button></div></form></section>`
       + box('users','Users') + box('audit','Audit log') + account;
   }
-  $('dash').innerHTML = html; lastHtml = {}; map = null; fitted = false;
+  $('dash').innerHTML = '<nav class="nav-tabs" id="nav-tabs"></nav>' + html; lastHtml = {}; map = null; fitted = false;
+  gps().then((p) => { myPos = p; drawMap(); }).catch(() => {});
+  const tabs = $('nav-tabs');
+  $('dash').querySelectorAll('section').forEach((sec, idx) => {
+    const h = sec.querySelector('h2, summary b');
+    if (!h) return;
+    sec.id = sec.id || 'sec-' + idx;
+    const a = document.createElement('a');
+    a.href = '#' + sec.id;
+    a.textContent = h.textContent;
+    if (idx === 0) a.className = 'active';
+    a.onclick = () => { tabs.querySelectorAll('a').forEach((x) => x.classList.remove('active')); a.classList.add('active'); };
+    tabs.appendChild(a);
+  });
 
   const profile = $('profile');
   profile.elements.namedItem('name').value = me.name; profile.elements.email.value = me.email;
@@ -161,7 +238,10 @@ function layout() {
       try {
         const body = {...form(report), photo: await shrink($('report-photo'))};
         if ($('report-gps').checked) Object.assign(body, await gps());
-        if (await act('incidents', body, 'Report submitted. It is unverified until checked.')) { report.reset(); wireLocation(report, me.role === 'citizen' ? me : {}); }
+        if (await act('incidents', body, 'Report submitted. It is unverified until checked.')) {
+          if (window.saveToFirestore) window.saveToFirestore('incidents', {category: body.category, title: body.title, description: body.description, lat: body.lat ?? null, lng: body.lng ?? null, role: me?.role || 'citizen'});
+          report.reset(); wireLocation(report, me.role === 'citizen' ? me : {});
+        }
       } catch (err) { say(err.message); }
       b.disabled = false;
     };
@@ -171,18 +251,32 @@ function layout() {
     try {
       say('Getting your location…');
       const body = {...form($('sos')), ...await gps(), photo: await shrink($('sos-photo'))};
-      if (await act('sos', body, 'SOS sent. Also call 112 if you are in danger.')) $('sos').reset();
+      if (await act('sos', body, 'SOS sent. Also call 112 if you are in danger.')) {
+        if (window.saveToFirestore) window.saveToFirestore('sos', {kind: body.kind, description: body.description, lat: body.lat ?? null, lng: body.lng ?? null, role: me?.role || 'citizen'});
+        $('sos').reset();
+      }
     } catch (err) { say(err.message); }
     b.disabled = false;
   };
   if ($('near-btn')) $('near-btn').onclick = async () => {
     try {
+      const km = Math.max(1, Math.min(100, parseInt($('near-km')?.value || '25', 10) || 25));
       const p = await gps(); $('near').textContent = 'Loading…';
       const get = async (u) => (await fetch(u)).json();
-      const [h, w] = await Promise.all([get(`/api/nearby-hospitals?lat=${p.lat}&lng=${p.lng}`), me.role === 'citizen' ? get(`/api/live?lat=${p.lat}&lng=${p.lng}`) : null]);
+      const [h, w] = await Promise.all([get(`/api/nearby-hospitals?lat=${p.lat}&lng=${p.lng}&km=${km}`), me.role === 'citizen' ? get(`/api/live?lat=${p.lat}&lng=${p.lng}`) : null]);
+      hospitals = h.items || [];
+      weather = w;
+      if ($('map-weather') && weather && weather.temp !== undefined) {
+        $('map-weather').innerHTML = `🌦️ <b>${esc(weather.temp)} °C</b> • rain ${esc(weather.rain)} mm • humidity ${esc(weather.humidity)}% • wind ${esc(weather.wind)} km/h`;
+      }
       $('near').innerHTML = (w ? `<div class="card">${w.temp === undefined ? 'Weather unavailable' : `${esc(w.mode === 'live' ? 'LIVE' : 'Saved forecast')} • ${esc(w.temp)} °C • rain ${esc(w.rain)} mm • humidity ${esc(w.humidity)}% • wind ${esc(w.wind)} km/h<div class="muted">Open-Meteo.com, as of ${esc(w.time)} IST</div>`}</div>` : '')
-        + ((h.items || []).slice(0, 6).map((x) => `<div class="card"><b>${esc(x.name)}</b> • ${esc(x.km)} km ${x.phone ? '• ' + esc(x.phone) : ''}</div>`).join('') || '<div class="card">Data unavailable</div>')
+        + (hospitals.map((x, idx) => `<div class="card"><b>🏥 ${esc(x.name)}</b> • ${esc(x.km)} km ${x.phone ? `• 📞 <a href="tel:${esc(x.phone)}">${esc(x.phone)}</a>` : `• <a class="muted" target="_blank" rel="noopener" href="https://www.google.com/search?q=${encodeURIComponent(x.name + ' hospital phone number')}">Find phone</a>`}<div style="margin-top:6px"><button type="button" class="alt" data-hosp="${idx}">View on map</button> <a class="btn alt" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${x.lat},${x.lng}">Directions</a></div></div>`).join('') || '<div class="card">Data unavailable</div>')
         + '<p class="muted">Hospitals: © OpenStreetMap contributors. Straight-line distance.</p>';
+      $('near').querySelectorAll('[data-hosp]').forEach((b) => b.onclick = () => {
+        const hItem = hospitals[+b.dataset.hosp];
+        if (map && hItem) { map.setView([hItem.lat, hItem.lng], 15); $('map').scrollIntoView({behavior:'smooth'}); }
+      });
+      drawMap();
     } catch (err) { say(err.message); }
   };
   const staff = $('staff');
@@ -207,7 +301,7 @@ function sosCard(s) {
   if (me.role === 'admin') {
     if (['Pending','Assigned','Escalated'].includes(s.status)) buttons += `<select id="team-${s.id}" style="width:auto"><option value="">Choose rescue team</option>${staffList('rescue').map((u) => {
       const busy = data.sos.filter((x) => x.rescue?.id === u.id && !['Rescued','Closed','Escalated'].includes(x.status)).length;
-      return `<option value="${u.id}">${esc(u.name)} (${busy ? busy + ' active' : 'free'})</option>`; }).join('')}</select><button data-do="assign" data-id="${s.id}">Assign</button>`;
+      return `<option value="${u.id}" ${s.rescue?.id === u.id ? 'selected' : ''}>${esc(u.name)} (${busy ? busy + ' active' : 'free'})</option>`; }).join('')}</select><button data-do="assign" data-id="${s.id}">${s.status === 'Assigned' ? 'Reassign' : 'Assign'}</button>`;
     if (['Rescued','Pending','Escalated'].includes(s.status)) buttons += `<button class="alt" data-do="close" data-id="${s.id}" data-v="${s.status}">Close</button>`;
     buttons += `<button class="alt" data-do="priority" data-id="${s.id}" data-v="${s.priority}">Change priority</button>`;
   }
@@ -244,6 +338,8 @@ function drawMap() {
   layer.clearLayers();
   const points = [];
   const dot = (p, color, label) => { L.circleMarker([p.lat, p.lng], {radius:9, color, fillOpacity:.6}).bindPopup(esc(label)).addTo(layer); points.push([p.lat, p.lng]); };
+  if (myPos) dot(myPos, '#22c55e', me.role === 'rescue' ? '🚑 Your location (Rescue Officer)' : '📍 Your location');
+  hospitals.forEach((h) => dot(h, '#38bdf8', `🏥 ${h.name} (${h.km} km)${h.phone ? ' • ' + h.phone : ''}`));
   data.sos.filter((s) => s.lat != null && !['Rescued','Closed'].includes(s.status)).forEach((s) => dot(s, '#ef4444', `SOS-${s.id} ${s.kind} (${s.status})`));
   data.incidents.filter((i) => i.lat != null && !['Rejected','Duplicate','Resolved'].includes(i.status)).forEach((i) => dot(i, '#eab308', `INC-${i.id} ${i.title} (${i.status})`));
   if (points.length && !fitted) { map.fitBounds(points, {maxZoom:15, padding:[30,30]}); fitted = true; }
@@ -304,15 +400,15 @@ document.addEventListener('click', async (e) => {
   if (what === 'route') return showRoute(data.sos.find((s) => s.id == id));
   if (what === 'stop') return act(`sos/${id}/stop`, {}, 'Live updates stopped. Your team can still see the last point.');
   if (what === 'status') {
-    const note = v === 'Escalated' ? prompt('Why can you not reach them?') : '';
+    const note = v === 'Escalated' ? await askModal('Why can you not reach them?') : '';
     if (note !== null) act(`sos/${id}/status`, {status:v, note});
   }
   if (what === 'assign') act(`sos/${id}/assign`, {rescueId: $('team-' + id).value}, 'Team assigned');
   if (what === 'close') {
-    const note = v === 'Rescued' ? '' : prompt('Reason for closing without rescue:');
+    const note = v === 'Rescued' ? '' : await askModal('Reason for closing without rescue:');
     if (note !== null) act(`sos/${id}/close`, {note});
   }
-  if (what === 'priority') { const p = prompt('Priority: Critical, High, Medium or Low', v); if (p) act(`sos/${id}/priority`, {priority:p}); }
+  if (what === 'priority') { const p = await askModal('Select priority', v, ['Critical','High','Medium','Low']); if (p) act(`sos/${id}/priority`, {priority:p}); }
   if (what === 'iassign') act(`incidents/${id}/assign`, {officerId: $('officer-' + id).value}, 'Officer assigned');
   if (what === 'decide') {
     b.disabled = true;
@@ -330,7 +426,7 @@ document.addEventListener('click', async (e) => {
     } catch (err) { say(err.message); }
   }
   if (what === 'active') act(`users/${id}/active`, {active: !!v});
-  if (what === 'reset') { const p = prompt('New password (8+ characters):'); if (p) act(`users/${id}/reset`, {password:p}, 'Password reset'); }
+  if (what === 'reset') { const p = await askModal('New password (8+ characters):', '', null, 'password'); if (p) act(`users/${id}/reset`, {password:p}, 'Password reset'); }
 });
 
 async function refresh() {
@@ -352,6 +448,31 @@ async function boot() {
   if (me) timer = setTimeout(tick, 5000);
 }
 boot();
+</script>
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
+  import { getFirestore, collection, addDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyDvAyr_M-oXlqKAmqTiwGjQ4LaBWMl1yuI",
+    authDomain: "system-managment-ec130.firebaseapp.com",
+    projectId: "system-managment-ec130",
+    storageBucket: "system-managment-ec130.firebasestorage.app",
+    messagingSenderId: "841021457764",
+    appId: "1:841021457764:web:24aef77edccbe62ccb2671"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+  window.firebaseApp = app;
+  window.firebaseDb = db;
+  window.saveToFirestore = async (colName, payload) => {
+    try {
+      await addDoc(collection(db, colName), { ...payload, createdAt: serverTimestamp() });
+    } catch (e) {
+      console.warn('Firestore sync failed:', e);
+    }
+  };
 </script>
 </body>
 </html>

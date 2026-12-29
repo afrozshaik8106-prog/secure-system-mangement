@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.db
+hospital_cache/
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/local.properties

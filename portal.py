@@ -355,7 +355,17 @@ def route_post(path, user, body, handler):
         audit(new, "REGISTER", "User:%s" % new["id"])
         return {"user": public_user(new)}, start_session(new)
     if path == "login":
-        mobile, role = text(body, "mobile", 10, True), text(body, "role", 10, True)
+        role = text(body, "role", 10, True)
+        if role == "citizen":
+            found = one("SELECT * FROM p_users WHERE mobile = ? AND role = 'citizen'", ("guest",))
+            if not found:
+                query("""INSERT INTO p_users (role, name, mobile, email, password, state, district, mandal, village, pincode, active, created_at)
+                         VALUES ('citizen', 'Citizen', 'guest', '', ?, '', '', '', '', '', 1, ?)""",
+                      (hash_password(secrets.token_hex(16)), now()))
+                found = one("SELECT * FROM p_users WHERE mobile = ? AND role = 'citizen'", ("guest",))
+            audit(found, "LOGIN", "User:%s" % found["id"])
+            return {"user": public_user(found)}, start_session(found)
+        mobile = text(body, "mobile", 10, True)
         limit("login-ip:" + ip, 20, 600)
         limit("login:" + ip + mobile, 6, 600)
         found = one("SELECT * FROM p_users WHERE mobile = ?", (mobile,))

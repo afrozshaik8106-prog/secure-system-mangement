@@ -1,0 +1,9 @@
+{
+  "name": "Secure Management Portal",
+  "short_name": "SecureMgmt",
+  "start_url": "/portal",
+  "display": "standalone",
+  "background_color": "#060b18",
+  "theme_color": "#0891b2",
+  "description": "Emergency SOS, live weather, nearby hospitals, and incident reporting portal."
+}
