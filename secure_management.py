@@ -40,7 +40,7 @@ PORT = int(os.environ.get("PORT", sys.argv[1] if len(sys.argv) > 1 and sys.argv[
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_data.db")
 HOST = os.environ.get("HOST", "127.0.0.1")
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "Admin@123")
 if DATABASE_URL:
     import psycopg
     from psycopg.rows import dict_row
