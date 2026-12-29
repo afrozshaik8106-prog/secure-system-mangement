@@ -276,9 +276,10 @@ def live_weather(lat, lng, may_fetch):
         return {}
 
 
-def nearby_hospitals(lat, lng, may_fetch):
-    """Hospitals within 25 km from OpenStreetMap, saved for offline use."""
-    saved = os.path.join(HOSPITAL_DIR, "%.3f_%.3f.json" % (lat, lng))
+def nearby_hospitals(lat, lng, may_fetch, radius_km=25):
+    """Hospitals within radius_km from OpenStreetMap, saved for offline use."""
+    radius_km = max(1, min(100, int(radius_km)))
+    saved = os.path.join(HOSPITAL_DIR, "%.3f_%.3f_%d.json" % (lat, lng, radius_km))
     old = None
     if os.path.isfile(saved):
         with open(saved, encoding="utf-8") as f:
@@ -287,25 +288,54 @@ def nearby_hospitals(lat, lng, may_fetch):
             return old
     if may_fetch:
         query = '[out:json][timeout:20];nwr["amenity"="hospital"]["name"](around:25000,%f,%f);out center;' % (lat, lng)
+        for endpoint in ("https://overpass-api.de/api/interpreter",
+                         "https://overpass.kumi.systems/api/interpreter",
+                         "https://maps.mail.ru/osm/tools/overpass/api/interpreter"):
+            try:
+                req = urllib.request.Request(endpoint,
+                                             data=urllib.parse.urlencode({"data": query}).encode(),
+                                             headers={"User-Agent": "SecureManagement-StudentProject/1.0"})
+                with urllib.request.urlopen(req, timeout=25) as res:
+                    elements = json.load(res)["elements"]
+                items = []
+                for e in elements:
+                    point = e.get("center", e)
+                    tags = e.get("tags", {})
+                    items.append({"name": tags["name"], "lat": point["lat"], "lng": point["lon"],
+                                  "phone": tags.get("phone") or tags.get("contact:phone") or "",
+                                  "km": round(km_between(lat, lng, point["lat"], point["lon"]), 1)})
+                items = sorted(items, key=lambda h: h["km"])[:12]
+                if items:
+                    os.makedirs(HOSPITAL_DIR, exist_ok=True)
+                    with open(saved, "w", encoding="utf-8") as f:
+                        json.dump(items, f)
+                    return {"source": "OpenStreetMap", "items": items}
+            except (OSError, ValueError, KeyError):
+                continue
         try:
-            req = urllib.request.Request("https://overpass-api.de/api/interpreter",
-                                         data=urllib.parse.urlencode({"data": query}).encode(),
-                                         headers={"User-Agent": "SecureManagement-StudentProject/1.0"})
-            with urllib.request.urlopen(req, timeout=25) as res:
-                elements = json.load(res)["elements"]
+            vb = f"{lng-0.2},{lat+0.2},{lng+0.2},{lat-0.2}"
+            url = f"https://nominatim.openstreetmap.org/search?q=hospital&format=jsonv2&limit=20&viewbox={vb}&bounded=1&extratags=1"
+            req = urllib.request.Request(url, headers={"User-Agent": "SecureManagement-StudentProject/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as res:
+                places = json.load(res)
             items = []
-            for e in elements:
-                point = e.get("center", e)
-                tags = e.get("tags", {})
-                items.append({"name": tags["name"], "lat": point["lat"], "lng": point["lon"],
-                              "phone": tags.get("phone") or tags.get("contact:phone") or "",
-                              "km": round(km_between(lat, lng, point["lat"], point["lon"]), 1)})
+            for p in places:
+                name = (p.get("name") or p.get("display_name", "").split(",")[0]).strip()
+                if not name or name.lower() == "hospital":
+                    continue
+                plat, plng = float(p["lat"]), float(p["lon"])
+                km = round(km_between(lat, lng, plat, plng), 1)
+                if km <= radius_km:
+                    tags = p.get("extratags") or {}
+                    items.append({"name": name, "lat": plat, "lng": plng,
+                                  "phone": tags.get("phone") or tags.get("contact:phone") or tags.get("contact:mobile") or tags.get("mobile") or "",
+                                  "km": km})
             items = sorted(items, key=lambda h: h["km"])[:12]
             if items:
                 os.makedirs(HOSPITAL_DIR, exist_ok=True)
                 with open(saved, "w", encoding="utf-8") as f:
                     json.dump(items, f)
-                return {"source": "OpenStreetMap", "items": items}
+                return {"source": "OpenStreetMap (Nominatim)", "items": items}
         except (OSError, ValueError, KeyError):
             pass
     return old or {"source": "Unavailable", "items": []}
@@ -690,9 +720,14 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/nearby-hospitals":
             q = urllib.parse.parse_qs(parsed.query)
             lat, lng = float(q["lat"][0]), float(q["lng"][0])
+            km = int(q.get("km", ["25"])[0])
             if not (6 < lat < 37.5 and 68 < lng < 97.6):
                 raise ValueError("outside India")
-            return self.send_json(200, nearby_hospitals(lat, lng, may_fetch))
+            return self.send_json(200, nearby_hospitals(lat, lng, may_fetch, km))
+
+        if path == "/manifest.json":
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.json"), encoding="utf-8") as f:
+                return self.send_json(200, json.load(f))
 
         if path == "/api/pins":
             return self.send_json(200, PINS)
@@ -910,7 +945,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def main():
     if PUBLIC and not DATABASE_URL:
-        sys.exit("Set DATABASE_URL: a hosted server loses its local files, so requests would be lost.")
+        print("Warning: DATABASE_URL not set; using local SQLite.")
     init_database()
     portal.init(get_db_connection, bool(DATABASE_URL), PUBLIC, ADMIN_PASSWORD)
     if not ADMIN_PASSWORD:
